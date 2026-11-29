@@ -371,7 +371,9 @@ jobs:
         run: |
           scripts/ci-blob.sh unpack . "$RUNNER_TEMP/kc.tar.zst.enc.000"
           zstd -d -q -c "$RUNNER_TEMP/bundles.tar.zst" | tar -xf -
+          export MACOS_RECOVERY_CPU_PROFILE="$PWD/configs/vmpkg-27.2.json"
           python3 scripts/product.py boot
+          PYTHONPATH=scripts python3 -c 'import os; from pathlib import Path; from recovery_cpu import verify_adt_cpu_profile; print("Boot ADT vCPUs verified:", verify_adt_cpu_profile(Path("out/app/kernel.macho.adt").read_bytes(), os.environ["MACOS_RECOVERY_CPU_PROFILE"]))'
           python3 scripts/product.py stage
       - name: Pack the image
         working-directory: ws
@@ -391,6 +393,49 @@ jobs:
           cp "$image/image.tar.zst.enc.sha256" "$image/plain/"
           rm -rf "$stage"
           cat "$image/plain/sha256.txt"
+      # Single-file .vmpkg (volume_count=0): data-store -> data-pcie (GPT wrapper), then boot.img +
+      # data-pcie.img + edk2-macos.fd into one portable .vmpkg (zstd tar, data inlined after the
+      # manifest). The FDT this run rebuilt the boot ADT from is configs/k27-generated.dtb (PCI data
+      # disks + MMIO gpu/snd/media), matching virtio_transport=custom in configs/vmpkg-27.2.json.
+      - name: Pack vmpkg
+        working-directory: ws
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/gpt"
+          python3 research/pcie-data-2026-11-11/prepare-gpt.py "artifacts/$TAG/disk/scratch-data.img" "$RUNNER_TEMP/gpt"
+          gcc -O2 -o "$RUNNER_TEMP/store-to-raw" research/pcie-data-2026-11-11/store-to-raw.c
+          "$RUNNER_TEMP/store-to-raw" "artifacts/$TAG/disk/data-store.img" "$RUNNER_TEMP/data-pcie.img" \
+            "$RUNNER_TEMP/gpt/data-gpt-prefix.bin" "$RUNNER_TEMP/gpt/data-gpt-suffix.bin"
+          mkdir -p "$RUNNER_TEMP/vmpkg"
+          python3 scripts/build-vmpkg-manifest.py \
+            --template configs/vmpkg-27.2.json \
+            --payload "boot.img=out/product/k27/boot.img" \
+            --payload "data-pcie.img=$RUNNER_TEMP/data-pcie.img" \
+            --payload "edk2-macos.fd=configs/edk2-macos.fd" \
+            --output "$RUNNER_TEMP/vmpkg/manifest.json"
+          python3 scripts/vmpkg_tool.py pack \
+            --manifest "$RUNNER_TEMP/vmpkg/manifest.json" \
+            --file "boot.img=out/product/k27/boot.img" \
+            --file "data-pcie.img=$RUNNER_TEMP/data-pcie.img" \
+            --file "edk2-macos.fd=configs/edk2-macos.fd" \
+            --output "$RUNNER_TEMP/vmpkg/macos-27.2.vmpkg" --compression zstd
+          python3 scripts/vmpkg_tool.py inspect "$RUNNER_TEMP/vmpkg/macos-27.2.vmpkg" \
+            --verify-payloads --expected-report "$RUNNER_TEMP/vmpkg/macos-27.2.vmpkg.report.json"
+          ls -la "$RUNNER_TEMP/vmpkg/"
+      # The package goes up as the one file it is, nothing sliced: a release asset is capped at 2 GiB, an artifact is not
+      # (archive: false stores the file as it is, so the download is the .vmpkg itself and not a zip around it).
+      - uses: actions/upload-artifact@v7
+        id: vmpkg_artifact
+        with:
+          path: ${{ runner.temp }}/vmpkg/macos-27.2.vmpkg
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vmpkg-${{ env.TAG }}-${{ github.run_number }}-report
+          path: ${{ runner.temp }}/vmpkg/macos-27.2.vmpkg.report.json
+          retention-days: 14
       # the encrypted parts in one artifact: zip storing them as they are (compression-level 0), one upload instead of one per part
       - uses: actions/upload-artifact@v7
         with:
@@ -409,5 +454,5 @@ jobs:
         run: |
           release="image-$TAG-${{ github.run_number }}"
           gh release create "$release" --repo "$GITHUB_REPOSITORY" --prerelease --title "k27 $TAG image ${{ github.run_number }} (encrypted)" \
-            --notes "boot.img and a new install (data-store.img), ARTIFACT_KEY encrypted: scripts/ci-blob.sh unpack DIR image.tar.zst.enc.[0-9][0-9][0-9]"
-          gh release upload "$release" --repo "$GITHUB_REPOSITORY" "$RUNNER_TEMP"/image/image.tar.zst.enc.* "$RUNNER_TEMP"/image/plain/*
+            --notes "boot.img and a new install (data-store.img), ARTIFACT_KEY encrypted: scripts/ci-blob.sh unpack DIR image.tar.zst.enc.[0-9][0-9][0-9]. The importable package is the run's vmpkg artifact (macos-27.2.vmpkg, one 12 GB file, download it from the run page): a release asset is capped at 2 GiB, an artifact is not. macos-27.2.vmpkg.report.json lists every payload's size and sha256."
+          gh release upload "$release" --repo "$GITHUB_REPOSITORY" "$RUNNER_TEMP"/image/image.tar.zst.enc.[0-9][0-9][0-9] "$RUNNER_TEMP"/image/plain/*
